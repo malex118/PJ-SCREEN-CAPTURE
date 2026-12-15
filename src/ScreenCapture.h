@@ -1,4 +1,11 @@
 #pragma once
+// Header Windows/Direct3D HARUS di-include SEBELUM FFGLSDK.h.
+// FFGL.h mendefinisikan NOMSG/NOUSER dll sebelum memanggil windows.h, sehingga
+// tipe MSG/LPMSG hilang dan d3d11.h gagal dikompilasi jika di-include sesudahnya.
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
 #include <FFGLSDK.h>
 #include <atomic>
 #include <mutex>

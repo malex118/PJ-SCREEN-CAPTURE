@@ -223,7 +223,7 @@ FFResult ScreenCapture::SetFloatParameter( unsigned int i, float v )
 {
 	switch( i )
 	{
-	case 0: pMonitor = v; monitorIdx = std::min( 3, (int)( v * 4.0f ) ); break;
+	case 0: pMonitor = v; monitorIdx = std::max( 0, std::min( 3, (int)( v * 4.0f + 0.5f ) ) ); break;
 	case 1: pX = v; break;
 	case 2: pY = v; break;
 	case 3: pW = v; break;

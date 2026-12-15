@@ -1,19 +1,47 @@
 name: Build FFGL plugin
 on:
   push:
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FFGL_COMMIT: 5b6e07840277df9ec35a228b9eb067636316350f
+
 jobs:
   build:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - name: Clone FFGL SDK
-        run: git clone --depth 1 https://github.com/resolume/ffgl.git ffgl
+
+      - name: Ambil SDK FFGL
+        run: |
+          git init ffgl
+          git -C ffgl fetch --depth 1 https://github.com/resolume/ffgl.git $env:FFGL_COMMIT
+          git -C ffgl checkout FETCH_HEAD
+
+      - name: Install GLEW (statis)
+        run: vcpkg install glew:x64-windows-static
+
       - name: Configure
-        run: cmake -S . -B build -A x64
+        run: >
+          cmake -S . -B build -A x64
+          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          -DVCPKG_TARGET_TRIPLET=x64-windows-static
+
       - name: Build
         run: cmake --build build --config Release
+
       - uses: actions/upload-artifact@v4
         with:
           name: PJP-ScreenCapture-FFGL
-          path: build/Release/*.dll
+          path: build/Release/PJPScreenCapture.dll
+          if-no-files-found: error
+
+      - name: Lampirkan ke GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/Release/PJPScreenCapture.dll

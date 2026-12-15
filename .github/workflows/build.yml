@@ -1,0 +1,19 @@
+name: Build FFGL plugin
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone FFGL SDK
+        run: git clone --depth 1 https://github.com/resolume/ffgl.git ffgl
+      - name: Configure
+        run: cmake -S . -B build -A x64
+      - name: Build
+        run: cmake --build build --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PJP-ScreenCapture-FFGL
+          path: build/Release/*.dll

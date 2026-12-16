@@ -12,7 +12,8 @@ Copy DLL ke `Documents\Resolume Arena\Extra Effects`, restart Resolume.
 Plugin ada di tab **Sources** dengan nama **PJP Screen Capture**.
 
 ## Parameter
-- Monitor: 0 = Monitor 1, 0.25 = Monitor 2, 0.5 = Monitor 3, 0.75 = Monitor 4
+- Sumber: dropdown berisi semua monitor dan semua window aplikasi yang sedang terbuka saat plugin dimuat.
+- Cari Judul Window: ketik sebagian judul window (contoh: `chrome`, `powerpoint`). Kalau diisi, ini menang atas dropdown dan otomatis mencari ulang window-nya kalau ditutup lalu dibuka lagi.
 - X, Y, Lebar, Tinggi: crop area yang ditampilkan (0 sampai 1)
 
 ## Rilis versi

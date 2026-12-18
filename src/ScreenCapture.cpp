@@ -3,46 +3,41 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <algorithm>
-#include <string>
-#include <cwctype>
-#include <cstring>
-#include <dwmapi.h>
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <mutex>
+#include <thread>
 
 using namespace ffglex;
 using Microsoft::WRL::ComPtr;
 
-static CFFGLPluginInfo PluginInfo(
-	PluginFactory<ScreenCapture>,
-	"PJSC",
-	"PJP Screen Capture",
-	2, 1,
-	1, 0,
-	FF_SOURCE,
-	"Live capture monitor atau window aplikasi",
-	"Putra Jaya Production" );
-
-static const char vertexShader[] = R"(#version 410 core
-layout( location = 0 ) in vec4 vPosition;
-layout( location = 1 ) in vec2 vUV;
-out vec2 uv;
-void main() { gl_Position = vPosition; uv = vUV; }
-)";
-
-static const char fragShader[] = R"(#version 410 core
-uniform sampler2D inputTexture;
-uniform vec2 cropPos;
-uniform vec2 cropSize;
-in vec2 uv;
-out vec4 fragColor;
-void main()
+// ---------------------------------------------------------------- log
+// File log: %TEMP%\PJP_ScreenCapture_log.txt
+static void Log( const char* fmt, ... )
 {
-	// baris 0 tekstur = bagian atas layar
-	vec2 t = vec2( cropPos.x + uv.x * cropSize.x,
-	               cropPos.y + ( 1.0 - uv.y ) * cropSize.y );
-	fragColor = vec4( texture( inputTexture, t ).rgb, 1.0 ); // data BGRA diupload sebagai GL_BGRA
+	static std::mutex m;
+	std::lock_guard<std::mutex> l( m );
+	char path[MAX_PATH];
+	DWORD n = GetTempPathA( MAX_PATH, path );
+	if( n == 0 || n > MAX_PATH - 40 ) return;
+	strcat_s( path, "PJP_ScreenCapture_log.txt" );
+	FILE* f = nullptr;
+	if( fopen_s( &f, path, "a" ) != 0 || !f ) return;
+	SYSTEMTIME t;
+	GetLocalTime( &t );
+	fprintf( f, "%02d:%02d:%02d.%03d [%lu] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentThreadId() );
+	va_list a;
+	va_start( a, fmt );
+	vfprintf( f, fmt, a );
+	va_end( a );
+	fputc( '\n', f );
+	fclose( f );
 }
-)";
 
+// ---------------------------------------------------------------- capture service
+// Satu thread capture dipakai bersama oleh semua instance plugin
+// (Resolume membuat beberapa instance: preview, output, thumbnail).
 struct OutputTarget
 {
 	ComPtr<IDXGIAdapter1> adapter;
@@ -68,355 +63,241 @@ static std::vector<OutputTarget> ListOutputs()
 	return r;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Helper window
-// ---------------------------------------------------------------------------------------------
-#ifndef PW_CLIENTONLY
-#define PW_CLIENTONLY 0x1
-#endif
-#ifndef PW_RENDERFULLCONTENT
-#define PW_RENDERFULLCONTENT 0x2
-#endif
-
-static std::wstring Widen( const std::string& s )
+class CaptureService
 {
-	if( s.empty() ) return std::wstring();
-	const int n = MultiByteToWideChar( CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0 );
-	std::wstring w( (size_t)std::max( n, 0 ), L'\0' );
-	if( n > 0 ) MultiByteToWideChar( CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n );
-	return w;
-}
+public:
+	static CaptureService* Acquire()
+	{
+		std::lock_guard<std::mutex> l( gMutex );
+		if( !gInst ) gInst = new CaptureService();
+		gInst->refs++;
+		return gInst;
+	}
+	static void Release()
+	{
+		std::lock_guard<std::mutex> l( gMutex );
+		if( gInst && --gInst->refs <= 0 )
+		{
+			delete gInst;
+			gInst = nullptr;
+		}
+	}
 
-static std::string Narrow( const std::wstring& w )
-{
-	if( w.empty() ) return std::string();
-	const int n = WideCharToMultiByte( CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr );
-	std::string s( (size_t)std::max( n, 0 ), '\0' );
-	if( n > 0 ) WideCharToMultiByte( CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr );
-	return s;
-}
+	void SetMonitor( int i ) { monitorIdx = i; }
 
-static bool ContainsNoCase( const std::wstring& hay, const std::wstring& needle )
-{
-	if( needle.empty() ) return true;
-	auto it = std::search( hay.begin(), hay.end(), needle.begin(), needle.end(),
-	                       []( wchar_t a, wchar_t b ) { return std::towlower( a ) == std::towlower( b ); } );
-	return it != hay.end();
-}
+	// Copy frame terbaru kalau lebih baru dari 'serial'
+	bool Fetch( uint64_t& serial, std::vector<uint8_t>& out, int& w, int& h )
+	{
+		std::lock_guard<std::mutex> l( mtx );
+		if( frameSerial == serial || frameW == 0 ) return false;
+		out = frame;
+		w = frameW;
+		h = frameH;
+		serial = frameSerial;
+		return true;
+	}
 
-static std::wstring WindowTitle( HWND h )
-{
-	wchar_t buf[512] = {};
-	const int n = GetWindowTextW( h, buf, 512 );
-	return std::wstring( buf, (size_t)std::max( n, 0 ) );
-}
+private:
+	CaptureService()
+	{
+		running = true;
+		worker = std::thread( [this]() {
+			try { Loop(); }
+			catch( ... ) { Log( "exception di thread capture" ); }
+		} );
+	}
+	~CaptureService()
+	{
+		running = false;
+		if( worker.joinable() ) worker.join();
+		Log( "capture thread berhenti" );
+	}
 
-// window "normal" yang terlihat di taskbar / Alt+Tab
-static bool IsCapturable( HWND h )
-{
-	if( !IsWindowVisible( h ) ) return false;
-	if( GetWindow( h, GW_OWNER ) != nullptr ) return false;
-	if( GetWindowLongPtrW( h, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW ) return false;
-	BOOL cloaked = FALSE;
-	DwmGetWindowAttribute( h, DWMWA_CLOAKED, &cloaked, sizeof( cloaked ) );
-	if( cloaked ) return false;
-	RECT rc = {};
-	if( !GetClientRect( h, &rc ) || rc.right < 2 || rc.bottom < 2 ) return false; // minimize / kosong
-	return true;
-}
+	void Loop()
+	{
+		Log( "capture thread mulai" );
+		while( running )
+		{
+			const int want = monitorIdx;
+			auto list = ListOutputs();
+			if( list.empty() ) { Log( "tidak ada output DXGI" ); Sleep( 1000 ); continue; }
+			const int idx = std::min( want, (int)list.size() - 1 );
 
-struct EnumData
-{
-	std::vector<std::pair<HWND, std::wstring>> found;
-	std::wstring needle; // kosong = ambil semua
-	bool firstOnly = false;
+			ComPtr<ID3D11Device> dev;
+			ComPtr<ID3D11DeviceContext> ctx;
+			HRESULT hr = D3D11CreateDevice( list[idx].adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+			                                nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx );
+			if( FAILED( hr ) ) { Log( "D3D11CreateDevice gagal 0x%08X", (unsigned)hr ); Sleep( 1000 ); continue; }
+
+			ComPtr<IDXGIOutput1> out1;
+			if( FAILED( list[idx].output.As( &out1 ) ) ) { Log( "IDXGIOutput1 tidak ada" ); Sleep( 1000 ); continue; }
+
+			ComPtr<IDXGIOutputDuplication> dupl;
+			hr = out1->DuplicateOutput( dev.Get(), &dupl );
+			if( FAILED( hr ) ) { Log( "DuplicateOutput gagal 0x%08X (monitor %d)", (unsigned)hr, idx ); Sleep( 1000 ); continue; }
+			Log( "capture aktif di monitor %d", idx );
+
+			ComPtr<ID3D11Texture2D> staging;
+			UINT stW = 0, stH = 0;
+
+			while( running && want == monitorIdx )
+			{
+				DXGI_OUTDUPL_FRAME_INFO info = {};
+				ComPtr<IDXGIResource> res;
+				hr = dupl->AcquireNextFrame( 50, &info, &res );
+				if( hr == DXGI_ERROR_WAIT_TIMEOUT ) continue;
+				if( FAILED( hr ) ) { Log( "AcquireNextFrame 0x%08X, buat ulang", (unsigned)hr ); break; }
+
+				if( info.LastPresentTime.QuadPart == 0 ) { dupl->ReleaseFrame(); continue; }
+
+				ComPtr<ID3D11Texture2D> src;
+				res.As( &src );
+				D3D11_TEXTURE2D_DESC d;
+				src->GetDesc( &d );
+
+				if( !staging || d.Width != stW || d.Height != stH )
+				{
+					D3D11_TEXTURE2D_DESC sd = d;
+					sd.Usage = D3D11_USAGE_STAGING;
+					sd.BindFlags = 0;
+					sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+					sd.MiscFlags = 0;
+					staging.Reset();
+					if( FAILED( dev->CreateTexture2D( &sd, nullptr, &staging ) ) ) { dupl->ReleaseFrame(); break; }
+					stW = d.Width;
+					stH = d.Height;
+					Log( "frame %ux%u format %d", stW, stH, (int)d.Format );
+				}
+
+				ctx->CopyResource( staging.Get(), src.Get() );
+				dupl->ReleaseFrame();
+
+				D3D11_MAPPED_SUBRESOURCE m;
+				if( SUCCEEDED( ctx->Map( staging.Get(), 0, D3D11_MAP_READ, 0, &m ) ) )
+				{
+					{
+						std::lock_guard<std::mutex> l( mtx );
+						frame.resize( (size_t)stW * stH * 4 );
+						for( UINT y = 0; y < stH; y++ )
+							memcpy( &frame[(size_t)y * stW * 4], (uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)stW * 4 );
+						frameW = (int)stW;
+						frameH = (int)stH;
+						frameSerial++;
+					}
+					ctx->Unmap( staging.Get(), 0 );
+				}
+			}
+		}
+	}
+
+	static inline std::mutex gMutex;
+	static inline CaptureService* gInst = nullptr;
+
+	int refs = 0;
+	std::thread worker;
+	std::atomic<bool> running{ false };
+	std::atomic<int> monitorIdx{ 0 };
+	std::mutex mtx;
+	std::vector<uint8_t> frame;
+	int frameW = 0, frameH = 0;
+	uint64_t frameSerial = 0;
 };
 
-static BOOL CALLBACK EnumWindowsProc( HWND h, LPARAM lp )
-{
-	EnumData* d = reinterpret_cast<EnumData*>( lp );
-	if( !IsCapturable( h ) ) return TRUE;
-	const std::wstring t = WindowTitle( h );
-	if( t.empty() || t == L"Program Manager" ) return TRUE;
-	if( !ContainsNoCase( t, d->needle ) ) return TRUE;
-	d->found.push_back( { h, t } );
-	return d->firstOnly ? FALSE : TRUE;
-}
+// ---------------------------------------------------------------- plugin
+static CFFGLPluginInfo PluginInfo(
+	PluginFactory<ScreenCapture>,
+	"PJSC",
+	"PJP Screen Capture",
+	2, 1,
+	1, 1,
+	FF_SOURCE,
+	"Live screen capture (DXGI Desktop Duplication)",
+	"Putra Jaya Production" );
 
-static HWND FindWindowByTitle( const std::wstring& needle )
-{
-	EnumData d;
-	d.needle    = needle;
-	d.firstOnly = true;
-	EnumWindows( EnumWindowsProc, reinterpret_cast<LPARAM>( &d ) );
-	return d.found.empty() ? nullptr : d.found[0].first;
-}
+static const char vertexShader[] = R"(#version 410 core
+layout( location = 0 ) in vec4 vPosition;
+layout( location = 1 ) in vec2 vUV;
+out vec2 uv;
+void main() { gl_Position = vPosition; uv = vUV; }
+)";
 
-// ---------------------------------------------------------------------------------------------
-// Label dropdown
-// ---------------------------------------------------------------------------------------------
-// "Monitor 1 - 1920x1080 (utama)"
-static std::string MonitorLabel( int i, const std::vector<OutputTarget>& list )
+static const char fragShader[] = R"(#version 410 core
+uniform sampler2D inputTexture;
+uniform vec2 cropPos;
+uniform vec2 cropSize;
+in vec2 uv;
+out vec4 fragColor;
+void main()
 {
-	std::string s = "Monitor " + std::to_string( i + 1 );
-	if( i >= (int)list.size() ) return s;
-	DXGI_OUTPUT_DESC d = {};
-	if( FAILED( list[i].output->GetDesc( &d ) ) ) return s;
-	const int w = d.DesktopCoordinates.right - d.DesktopCoordinates.left;
-	const int h = d.DesktopCoordinates.bottom - d.DesktopCoordinates.top;
-	s += " - " + std::to_string( w ) + "x" + std::to_string( h );
-	if( d.DesktopCoordinates.left == 0 && d.DesktopCoordinates.top == 0 ) s += " (utama)";
-	return s;
+	vec2 t = vec2( cropPos.x + uv.x * cropSize.x,
+	               cropPos.y + ( 1.0 - uv.y ) * cropSize.y );
+	fragColor = vec4( texture( inputTexture, t ).rgb, 1.0 );
 }
+)";
 
 ScreenCapture::ScreenCapture()
 {
+	Log( "ScreenCapture dibuat" );
 	SetMinInputs( 0 );
 	SetMaxInputs( 0 );
-
-	// Daftar sumber: semua monitor + semua window yang sedang terbuka (maks 64 pilihan)
-	const auto outs = ListOutputs();
-	monitorCount    = std::max( 1, (int)std::min<size_t>( outs.size(), 8 ) );
-
-	EnumData ed;
-	EnumWindows( EnumWindowsProc, reinterpret_cast<LPARAM>( &ed ) );
-	const size_t maxWin = (size_t)( 64 - monitorCount );
-	for( size_t i = 0; i < ed.found.size() && windows.size() < maxWin; i++ )
-		windows.push_back( { ed.found[i].first, ed.found[i].second } );
-
-	const unsigned int total = (unsigned int)monitorCount + (unsigned int)windows.size();
-	SetOptionParamInfo( 0, "Sumber", total, 0.0f );
-	for( int i = 0; i < monitorCount; i++ )
-		SetParamElementInfo( 0, i, MonitorLabel( i, outs ).c_str(), (float)i );
-	for( size_t k = 0; k < windows.size(); k++ )
-	{
-		std::wstring t = windows[k].title;
-		if( t.size() > 48 ) t = t.substr( 0, 48 ) + L"...";
-		const std::string label = "Window: " + Narrow( t );
-		SetParamElementInfo( 0, (unsigned int)monitorCount + (unsigned int)k, label.c_str(), (float)( monitorCount + (int)k ) );
-	}
-
-	SetParamInfof( 1, "X",      FF_TYPE_STANDARD );
-	SetParamInfof( 2, "Y",      FF_TYPE_STANDARD );
-	SetParamInfof( 3, "Lebar",  FF_TYPE_STANDARD );
-	SetParamInfof( 4, "Tinggi", FF_TYPE_STANDARD );
-	SetParamInfo( 5, "Cari Judul Window", FF_TYPE_TEXT, (const char*)"" );
+	SetParamInfof( 0, "Monitor", FF_TYPE_STANDARD ); // 0=Mon1, 0.25=Mon2, 0.5=Mon3, 0.75=Mon4
+	SetParamInfof( 1, "X",       FF_TYPE_STANDARD );
+	SetParamInfof( 2, "Y",       FF_TYPE_STANDARD );
+	SetParamInfof( 3, "Lebar",   FF_TYPE_STANDARD );
+	SetParamInfof( 4, "Tinggi",  FF_TYPE_STANDARD );
 }
 
-ScreenCapture::~ScreenCapture() { StopWorker(); }
-
-void ScreenCapture::StartWorker()
+ScreenCapture::~ScreenCapture()
 {
-	if( running ) return;
-	running = true;
-	worker = std::thread( &ScreenCapture::CaptureLoop, this );
-}
-
-void ScreenCapture::StopWorker()
-{
-	running = false;
-	if( worker.joinable() ) worker.join();
-}
-
-void ScreenCapture::PushFrame( const uint8_t* src, int w, int h, size_t pitch )
-{
-	std::lock_guard<std::mutex> lock( mtx );
-	frame.resize( (size_t)w * h * 4 );
-	for( int y = 0; y < h; y++ )
-		memcpy( &frame[(size_t)y * w * 4], src + (size_t)y * pitch, (size_t)w * 4 );
-	frameW   = w;
-	frameH   = h;
-	frameNew = true;
-}
-
-void ScreenCapture::CaptureLoop()
-{
-	while( running )
-	{
-		const int gen    = configGen;
-		const int source = sourceIdx;
-		std::string filter;
-		{
-			std::lock_guard<std::mutex> lock( textMtx );
-			filter = titleFilter;
-		}
-		if( filter.empty() && source < monitorCount )
-			CaptureMonitor( source, gen );
-		else
-			CaptureWindow( source, filter, gen );
-	}
-}
-
-// --- Capture monitor penuh (DXGI Desktop Duplication) ---------------------------------------
-void ScreenCapture::CaptureMonitor( int monitor, int gen )
-{
-	while( running && gen == configGen )
-	{
-		auto list = ListOutputs();
-		if( list.empty() ) { Sleep( 500 ); continue; }
-		const int idx = std::min( monitor, (int)list.size() - 1 );
-
-		ComPtr<ID3D11Device> dev;
-		ComPtr<ID3D11DeviceContext> ctx;
-		if( FAILED( D3D11CreateDevice( list[idx].adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
-		                               nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx ) ) )
-		{ Sleep( 500 ); continue; }
-
-		ComPtr<IDXGIOutput1> out1;
-		if( FAILED( list[idx].output.As( &out1 ) ) ) { Sleep( 500 ); continue; }
-
-		ComPtr<IDXGIOutputDuplication> dupl;
-		if( FAILED( out1->DuplicateOutput( dev.Get(), &dupl ) ) ) { Sleep( 500 ); continue; }
-
-		ComPtr<ID3D11Texture2D> staging;
-		UINT stW = 0, stH = 0;
-
-		while( running && gen == configGen )
-		{
-			DXGI_OUTDUPL_FRAME_INFO info = {};
-			ComPtr<IDXGIResource> res;
-			HRESULT hr = dupl->AcquireNextFrame( 50, &info, &res );
-			if( hr == DXGI_ERROR_WAIT_TIMEOUT ) continue;
-			if( FAILED( hr ) ) break; // access lost (ganti resolusi, UAC, dll) -> buat ulang
-
-			if( info.LastPresentTime.QuadPart == 0 ) { dupl->ReleaseFrame(); continue; } // hanya update kursor
-
-			ComPtr<ID3D11Texture2D> src;
-			res.As( &src );
-			D3D11_TEXTURE2D_DESC d;
-			src->GetDesc( &d );
-
-			if( !staging || d.Width != stW || d.Height != stH )
-			{
-				D3D11_TEXTURE2D_DESC sd = d;
-				sd.Usage          = D3D11_USAGE_STAGING;
-				sd.BindFlags      = 0;
-				sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-				sd.MiscFlags      = 0;
-				staging.Reset();
-				if( FAILED( dev->CreateTexture2D( &sd, nullptr, &staging ) ) ) { dupl->ReleaseFrame(); break; }
-				stW = d.Width;
-				stH = d.Height;
-			}
-
-			ctx->CopyResource( staging.Get(), src.Get() );
-			dupl->ReleaseFrame();
-
-			D3D11_MAPPED_SUBRESOURCE m;
-			if( SUCCEEDED( ctx->Map( staging.Get(), 0, D3D11_MAP_READ, 0, &m ) ) )
-			{
-				PushFrame( (const uint8_t*)m.pData, (int)stW, (int)stH, (size_t)m.RowPitch );
-				ctx->Unmap( staging.Get(), 0 );
-			}
-		}
-	}
-}
-
-// --- Capture satu window aplikasi (PrintWindow, tetap jalan walau tertutup window lain) ---------
-HWND ScreenCapture::ResolveWindow( int source, const std::wstring& filter ) const
-{
-	if( !filter.empty() ) return FindWindowByTitle( filter ); // pencarian teks menang atas dropdown
-
-	const int k = source - monitorCount;
-	if( k < 0 || k >= (int)windows.size() ) return nullptr;
-	const WindowEntry& e = windows[(size_t)k];
-	if( IsWindow( e.hwnd ) ) return e.hwnd;
-	return FindWindowByTitle( e.title ); // window ditutup lalu dibuka lagi -> cari berdasarkan judul
-}
-
-void ScreenCapture::CaptureWindow( int source, const std::string& filter, int gen )
-{
-	SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
-
-	const std::wstring wfilter = Widen( filter );
-	HWND target                = nullptr;
-
-	HDC screenDC   = GetDC( nullptr );
-	HDC memDC      = CreateCompatibleDC( screenDC );
-	HBITMAP bmp    = nullptr;
-	HGDIOBJ oldBmp = nullptr;
-	void* bits     = nullptr;
-	int bw = 0, bh = 0;
-
-	while( running && gen == configGen )
-	{
-		const DWORD t0 = GetTickCount();
-
-		if( !target || !IsWindow( target ) )
-		{
-			target = ResolveWindow( source, wfilter );
-			if( !target ) { Sleep( 250 ); continue; } // window belum ada / belum dibuka
-		}
-		if( IsIconic( target ) ) { Sleep( 100 ); continue; } // diminimize: tahan frame terakhir
-
-		RECT rc = {};
-		GetClientRect( target, &rc );
-		const int w = rc.right, h = rc.bottom;
-		if( w < 2 || h < 2 || w > 8192 || h > 8192 ) { Sleep( 100 ); continue; }
-
-		if( !bmp || w != bw || h != bh )
-		{
-			if( bmp )
-			{
-				SelectObject( memDC, oldBmp );
-				DeleteObject( bmp );
-				bmp = nullptr;
-			}
-			BITMAPINFO bi                 = {};
-			bi.bmiHeader.biSize           = sizeof( BITMAPINFOHEADER );
-			bi.bmiHeader.biWidth          = w;
-			bi.bmiHeader.biHeight         = -h; // top-down
-			bi.bmiHeader.biPlanes         = 1;
-			bi.bmiHeader.biBitCount       = 32;
-			bi.bmiHeader.biCompression    = BI_RGB;
-			bmp = CreateDIBSection( screenDC, &bi, DIB_RGB_COLORS, &bits, nullptr, 0 );
-			if( !bmp ) { bw = bh = 0; Sleep( 100 ); continue; }
-			HGDIOBJ prev = SelectObject( memDC, bmp );
-			if( !oldBmp ) oldBmp = prev;
-			bw = w;
-			bh = h;
-		}
-
-		if( PrintWindow( target, memDC, PW_CLIENTONLY | PW_RENDERFULLCONTENT ) )
-			PushFrame( (const uint8_t*)bits, w, h, (size_t)w * 4 );
-		else
-			Sleep( 50 );
-
-		// target ~30 fps
-		const DWORD used = GetTickCount() - t0;
-		if( used < 33 ) Sleep( 33 - used );
-	}
-
-	if( bmp )
-	{
-		SelectObject( memDC, oldBmp );
-		DeleteObject( bmp );
-	}
-	DeleteDC( memDC );
-	ReleaseDC( nullptr, screenDC );
+	Log( "ScreenCapture dihapus" );
 }
 
 FFResult ScreenCapture::InitGL( const FFGLViewportStruct* vp )
 {
-	if( !shader.Compile( vertexShader, fragShader ) ) return FF_FAIL;
-	if( !quad.Initialise() ) return FF_FAIL;
-	glGenTextures( 1, &tex );
-	StartWorker();
-	return CFFGLPlugin::InitGL( vp );
+	try
+	{
+		Log( "InitGL" );
+		if( !shader.Compile( vertexShader, fragShader ) ) { Log( "shader gagal compile" ); return FF_FAIL; }
+		if( !quad.Initialise() ) { Log( "quad gagal" ); return FF_FAIL; }
+		glGenTextures( 1, &tex );
+		glReady = true;
+		return CFFGLPlugin::InitGL( vp );
+	}
+	catch( ... ) { Log( "exception di InitGL" ); return FF_FAIL; }
 }
 
 FFResult ScreenCapture::ProcessOpenGL( ProcessOpenGLStruct* )
 {
+	try
 	{
-		std::lock_guard<std::mutex> lock( mtx );
-		if( frameNew && frameW > 0 )
+		if( !glReady ) return FF_SUCCESS;
+
+		// thread capture baru jalan saat frame pertama diminta (bukan saat plugin hanya di-scan)
+		if( !svc )
+		{
+			svc = CaptureService::Acquire();
+			Log( "service di-acquire" );
+		}
+		svc->SetMonitor( std::min( 3, (int)( pMonitor * 4.0f ) ) );
+
+		int w = 0, h = 0;
+		const bool got = svc->Fetch( serial, local, w, h );
+
+		GLint prevActive = 0, prevTex = 0, prevAlign = 4;
+		glGetIntegerv( GL_ACTIVE_TEXTURE, &prevActive );
+		glActiveTexture( GL_TEXTURE0 );
+		glGetIntegerv( GL_TEXTURE_BINDING_2D, &prevTex );
+		glGetIntegerv( GL_UNPACK_ALIGNMENT, &prevAlign );
+
+		if( got )
 		{
 			glBindTexture( GL_TEXTURE_2D, tex );
 			glPixelStorei( GL_UNPACK_ALIGNMENT, 1 );
-			if( frameW != texW || frameH != texH )
+			if( w != texW || h != texH )
 			{
-				texW = frameW; texH = frameH;
-				glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, texW, texH, 0, GL_BGRA, GL_UNSIGNED_BYTE, frame.data() );
+				texW = w;
+				texH = h;
+				glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, local.data() );
 				glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
 				glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
 				glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
@@ -424,47 +305,50 @@ FFResult ScreenCapture::ProcessOpenGL( ProcessOpenGLStruct* )
 			}
 			else
 			{
-				glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, texW, texH, GL_BGRA, GL_UNSIGNED_BYTE, frame.data() );
+				glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, local.data() );
 			}
-			glBindTexture( GL_TEXTURE_2D, 0 );
-			frameNew = false;
 		}
-	}
-	if( texW == 0 ) return FF_SUCCESS;
 
-	ScopedShaderBinding shaderBinding( shader.GetGLID() );
-	glActiveTexture( GL_TEXTURE0 );
-	glBindTexture( GL_TEXTURE_2D, tex );
-	shader.Set( "inputTexture", 0 );
-	shader.Set( "cropPos", pX, pY );
-	shader.Set( "cropSize", std::max( 0.02f, pW ), std::max( 0.02f, pH ) );
-	quad.Draw();
-	glBindTexture( GL_TEXTURE_2D, 0 );
-	return FF_SUCCESS;
+		if( texW > 0 )
+		{
+			ScopedShaderBinding shaderBinding( shader.GetGLID() );
+			glBindTexture( GL_TEXTURE_2D, tex );
+			shader.Set( "inputTexture", 0 );
+			shader.Set( "cropPos", pX, pY );
+			shader.Set( "cropSize", std::max( 0.02f, pW ), std::max( 0.02f, pH ) );
+			quad.Draw();
+		}
+
+		glBindTexture( GL_TEXTURE_2D, (GLuint)prevTex );
+		glActiveTexture( (GLenum)prevActive );
+		glPixelStorei( GL_UNPACK_ALIGNMENT, prevAlign );
+		return FF_SUCCESS;
+	}
+	catch( ... ) { Log( "exception di ProcessOpenGL" ); return FF_FAIL; }
 }
 
 FFResult ScreenCapture::DeInitGL()
 {
-	StopWorker();
-	shader.FreeGLResources();
-	quad.Release();
-	if( tex ) { glDeleteTextures( 1, &tex ); tex = 0; }
-	texW = texH = 0;
-	return FF_SUCCESS;
+	try
+	{
+		Log( "DeInitGL" );
+		glReady = false;
+		if( svc ) { CaptureService::Release(); svc = nullptr; }
+		shader.FreeGLResources();
+		quad.Release();
+		if( tex ) { glDeleteTextures( 1, &tex ); tex = 0; }
+		texW = texH = 0;
+		serial = 0;
+		return FF_SUCCESS;
+	}
+	catch( ... ) { Log( "exception di DeInitGL" ); return FF_FAIL; }
 }
 
 FFResult ScreenCapture::SetFloatParameter( unsigned int i, float v )
 {
 	switch( i )
 	{
-	case 0:
-	{
-		pSource         = v;
-		const int total = monitorCount + (int)windows.size();
-		sourceIdx       = std::max( 0, std::min( total - 1, (int)( v + 0.5f ) ) ); // nilai = nomor pilihan dropdown
-		configGen++;
-		break;
-	}
+	case 0: pMonitor = v; break;
 	case 1: pX = v; break;
 	case 2: pY = v; break;
 	case 3: pW = v; break;
@@ -478,29 +362,11 @@ float ScreenCapture::GetFloatParameter( unsigned int i )
 {
 	switch( i )
 	{
-	case 0: return pSource;
+	case 0: return pMonitor;
 	case 1: return pX;
 	case 2: return pY;
 	case 3: return pW;
 	case 4: return pH;
 	}
 	return 0.0f;
-}
-
-FFResult ScreenCapture::SetTextParameter( unsigned int i, const char* v )
-{
-	if( i != 5 ) return FF_FAIL;
-	titleHost = v ? v : "";
-	{
-		std::lock_guard<std::mutex> lock( textMtx );
-		titleFilter = titleHost;
-	}
-	configGen++;
-	return FF_SUCCESS;
-}
-
-char* ScreenCapture::GetTextParameter( unsigned int i )
-{
-	if( i != 5 ) return nullptr;
-	return const_cast<char*>( titleHost.c_str() );
 }

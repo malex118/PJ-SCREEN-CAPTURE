@@ -7,6 +7,9 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
 set(FFGL_ROOT "${CMAKE_SOURCE_DIR}/ffgl" CACHE PATH "Lokasi resolume/ffgl")
 
+# SDK FFGL butuh GLEW (GL/glew.h). Diinstall via vcpkg (triplet x64-windows-static)
+find_package(GLEW REQUIRED)
+
 file(GLOB FFGL_SRC
   ${FFGL_ROOT}/source/lib/ffgl/*.cpp
   ${FFGL_ROOT}/source/lib/ffglex/*.cpp)
@@ -22,6 +25,6 @@ target_include_directories(PJPScreenCapture PRIVATE
   ${FFGL_ROOT}/source/lib/ffglex)
 
 target_compile_definitions(PJPScreenCapture PRIVATE
-  NOMINMAX _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
+  NOMINMAX _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN GLEW_STATIC)
 
-target_link_libraries(PJPScreenCapture PRIVATE opengl32 d3d11 dxgi)
+target_link_libraries(PJPScreenCapture PRIVATE GLEW::GLEW opengl32 d3d11 dxgi)

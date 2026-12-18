@@ -25,6 +25,6 @@ target_include_directories(PJPScreenCapture PRIVATE
   ${FFGL_ROOT}/source/lib/ffglex)
 
 target_compile_definitions(PJPScreenCapture PRIVATE
-  NOMINMAX _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN GLEW_STATIC)
+  NOMINMAX _CRT_SECURE_NO_WARNINGS GLEW_STATIC)
 
 target_link_libraries(PJPScreenCapture PRIVATE GLEW::GLEW opengl32 d3d11 dxgi)

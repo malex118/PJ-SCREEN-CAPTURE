@@ -1,3 +1,11 @@
+// windows.h harus lengkap (tanpa LEAN_AND_MEAN/NOUSER) supaya d3d11.h/ocidl.h menemukan tipe MSG
+#ifdef WIN32_LEAN_AND_MEAN
+#undef WIN32_LEAN_AND_MEAN
+#endif
+#ifdef NOUSER
+#undef NOUSER
+#endif
+#include <windows.h>
 #include "ScreenCapture.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
